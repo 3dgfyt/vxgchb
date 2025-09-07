@@ -1,0 +1,103 @@
+name: Advanced Secure RDP with Tailscale
+on:
+  workflow_dispatch:
+
+jobs:
+  rdp-setup:
+    runs-on: windows-latest
+    timeout-minutes: 3600
+    steps:
+
+      - name: Configure RDP
+        run: |
+          # Enable RDP
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          # Optional: Disable NLA
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+          # Allow RDP in firewall
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+          Restart-Service -Name TermService -Force
+
+      - name: Generate Random Password
+        id: generate_pass
+        run: |
+          Add-Type -AssemblyName System.Web
+          $pwd = [System.Web.Security.Membership]::GeneratePassword(16,3)
+          echo "RDP_PASSWORD=$pwd" >> $env:GITHUB_ENV
+          echo "::set-output name=RDP_PASSWORD::$pwd"
+
+      - name: Create RDP User
+        run: |
+          $username = "TOOLBOXLAP"
+          $password = $env:RDP_PASSWORD
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+          if (-not (Get-LocalUser -Name $username -ErrorAction SilentlyContinue)) {
+              New-LocalUser -Name $username -Password $securePass -AccountNeverExpires
+          }
+
+          Add-LocalGroupMember -Group "Administrators" -Member $username
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username
+
+          echo "RDP_USER=$username" >> $env:GITHUB_ENV
+
+      - name: Install Tailscale
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Connect Tailscale
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 10) {
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned. Exiting."
+              exit 1
+          }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: Verify RDP
+        run: |
+          $result = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $result.TcpTestSucceeded) {
+              Write-Error "RDP port 3389 unreachable!"
+              exit 1
+          }
+          Write-Host "RDP reachable: $env:TAILSCALE_IP"
+
+      - name: Send Telegram Notification
+        if: success()
+        run: |
+          $chatID = "${{ secrets.TELEGRAM_CHAT_ID }}"
+          $botToken = "${{ secrets.TELEGRAM_BOT_TOKEN }}"
+          $message = "✅ RDP Setup Complete`nIP: $env:TAILSCALE_IP`nUser: $env:RDP_USER`nPassword: $env:RDP_PASSWORD"
+          Invoke-RestMethod -Uri "https://api.telegram.org/bot$botToken/sendMessage" -Method Post -Body @{ chat_id=$chatID; text=$message }
+
+      - name: Maintain RDP Connection
+        run: |
+          Write-Host "================ RDP INFO ================="
+          Write-Host "IP: $env:TAILSCALE_IP"
+          Write-Host "User: $env:RDP_USER"
+          Write-Host "Password: $env:RDP_PASSWORD"
+          Write-Host "=========================================="
+          while ($true) {
+              Start-Sleep -Seconds 300
+          }
+
+      - name: Cleanup on Exit
+        if: failure() || cancelled()
+        run: |
+          Remove-LocalUser -Name "TOOLBOXLAP" -ErrorAction SilentlyContinue
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" down
+          Write-Host "Cleanup complete"
